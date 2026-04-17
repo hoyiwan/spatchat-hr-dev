@@ -17,12 +17,13 @@ from storage import (
     get_cached_df, set_cached_df,
     get_cached_headers, set_cached_headers,
     clear_all_results,
-    mcp_results, kde_results,
-    requested_percents, requested_kde_percents,
-    save_all_mcps_zip, 
+    mcp_results, kde_results, akde_results,
+    requested_percents, requested_kde_percents, requested_akde_percents,
+    save_all_mcps_zip,
     set_locoh_results, get_locoh_results,
-    set_dbbmm_results, get_dbbmm_results, 
-    requested_dbbmm_percents
+    set_dbbmm_results, get_dbbmm_results,
+    requested_dbbmm_percents,
+    set_akde_results, get_akde_results,
 )
 
 from llm_utils import ask_llm
@@ -40,7 +41,8 @@ from dataset_context import build_dataset_context
 
 from estimators.locoh import compute_locoh, LoCoHParams
 from estimators.dbbmm import compute_dbbmm, DBBMMParams
-from estimators.kde import add_kdes, KDEParams  # params-enabled KDE
+from estimators.kde import add_kdes, KDEParams
+from estimators.akde import add_akdes, AKDEParams
 
 print("Starting SpatChat: Home Range Analysis (app.py) — handlers only")
 
@@ -68,31 +70,29 @@ def _json_safe(x):
         return {k: _json_safe(v) for k, v in x.items()}
     return x
 
+
 def _home_range_help() -> str:
     return (
-        "Estimators available: MCP, KDE, LoCoH, dBBMM.\n\n"
+        "Estimators available: MCP, KDE, AKDE, LoCoH, dBBMM.\n\n"
         "Examples:\n"
         "• I want 100 MCP\n"
         "• I want 95 KDE\n"
+        "• I want AKDE\n"
+        "• I want AKDE 50 and 95\n"
         "• I want LoCoH 50 and 95\n"
         "• I want dBBMM 95\n\n"
         "Ask me about parameter options anytime."
     )
 
+
 def parse_kv_tokens(text: str) -> dict:
-    """
-    Parse key=value tokens without breaking comma-separated lists.
-    Examples:
-      "locoh k=10 a=1500 isopleths=50,95"
-      "dbbmm 95 le=20 res=75 buf=1500 window=31 margin=11 subs=40"
-      "kde 95 bw=300m kernel=epanechnikov gres=50m"
-    """
     toks = {}
     for m in re.finditer(r'([A-Za-z_]+)\s*=\s*([^\s]+)', text):
         k = m.group(1).lower()
         v = m.group(2).strip().rstrip(",")
         toks[k] = v
     return toks
+
 
 def _summarize_locoh(res: dict, params: LoCoHParams) -> str:
     lines = [f"LoCoH ({params.method}) complete. Areas (km²):"]
@@ -104,13 +104,14 @@ def _summarize_locoh(res: dict, params: LoCoHParams) -> str:
             lines.append(f"- {animal_id}: " + ", ".join(parts))
     return "\n".join(lines) if got else "LoCoH finished, but no polygons were built."
 
-# Track per-upload “pending questions”
+
 PENDING_QUESTIONS = {
     "need_id": False,
     "need_ts": False,
     "ts_prompted": False,
     "id_prompted": False,
 }
+
 
 def _current_dataset_context():
     df = get_cached_df()
@@ -119,7 +120,7 @@ def _current_dataset_context():
     except Exception:
         return {"empty": True}
 
-# --- permissive level parser for MCP (allows 100) -----------------------------------
+# --- permissive level parser (allows 100) -----------------------------------
 def _parse_levels_allow_100(text: str) -> list[int]:
     raw = re.findall(r'\b(100|[1-9]?[0-9])\b', text)
     out, seen = [], set()
@@ -147,6 +148,8 @@ def _reset_session_state():
 
 # --- detect "parameter question" (no levels, no key=val, no action verb) ------------
 _PARAM_VERBS = ("run", "compute", "calculate", "do", "make", "generate", "plot", "draw", "want")
+
+
 def _is_parameter_question(msg: str, keyword: str) -> bool:
     s = msg.lower()
     if keyword not in s:
@@ -164,7 +167,6 @@ def _wants_parameters_overview(msg: str) -> bool:
     s = msg.lower().strip()
     if any(v in s for v in _PARAM_VERBS):
         return False
-    # generic ask without an estimator keyword
     return any(w in s for w in ("param", "option", "argument", "how to set", "available settings"))
 
 # --- parse human distances like "300m", "0.5km", "1k" to meters ---------------------
@@ -178,7 +180,7 @@ def _parse_distance_to_meters(s: str) -> float:
         return float(s[:-1])
     return float(s)
 
-# --- NEW: one source of truth for parameter help ------------------------------------
+# --- one source of truth for parameter help ------------------------------------
 def _parameters_markdown(which: str | None = None) -> str:
     mcp = (
         "**MCP (Minimum Convex Polygon)**\n"
@@ -187,12 +189,21 @@ def _parameters_markdown(which: str | None = None) -> str:
     kde = (
         "**KDE (Kernel Density Estimation)**\n"
         "• `isopleths`: UD contours to export (e.g., 50,95). Example: `kde 95`\n"
-        "• `bw` / `bandwidth` / `h` **(meters or km)**: kernel bandwidth in UTM meters. "
-        "Examples: `bw=300m`, `bw=0.5km` (500 m)\n"
-        "• `kernel`: one of `gaussian`, `epanechnikov`, `tophat`, `exponential`, `linear`, `cosine`. "
-        "Example: `kernel=epanechnikov`\n"
+        "• `bw` / `bandwidth` / `h` **(meters or km)**: kernel bandwidth in UTM meters. Examples: `bw=300m`, `bw=0.5km`\n"
+        "• `kernel`: one of `gaussian`, `epanechnikov`, `tophat`, `exponential`, `linear`, `cosine`. Example: `kernel=epanechnikov`\n"
         "• `gres` / `grid_res` **(meters or km)**: grid cell size for the raster (optional). Example: `gres=50m`\n"
-        "Examples: `kde 95 bw=300m kernel=epanechnikov`,  `kde 50,95 bw=0.5km`\n"
+        "Examples: `kde 95 bw=300m kernel=epanechnikov`, `kde 50,95 bw=0.5km`\n"
+    )
+    akde = (
+        "**AKDE (Autocorrelated Kernel Density Estimation)**\n"
+        "• `isopleths`: UD contours (e.g., 50,95). Default is `95` if omitted. Examples: `akde`, `akde 95`\n"
+        "• `model`: one of `auto`, `ou`, `ouf`. Example: `akde 95 model=ou`\n"
+        "• `min_points`: minimum relocations required per track. Default 15\n"
+        "• `variogram_res`: subsampling factor for faster variogram estimation. Default 1\n"
+        "• `variogram_dt`: lag-bin width in seconds (optional)\n"
+        "• `bw` / `bandwidth` / `h` **(meters or km)**: optional manual bandwidth override\n"
+        "• `gres` / `grid_res` **(meters or km)**: grid cell size for the raster (optional)\n"
+        "Examples: `akde`, `akde 95 model=ouf`, `akde 50,95 gres=50m`, `akde 95 bw=300m`\n"
     )
     locoh = (
         "**LoCoH (Local Convex Hull)**\n"
@@ -213,16 +224,22 @@ def _parameters_markdown(which: str | None = None) -> str:
         "• `isopleths`: UD contours (e.g., 50,95). Example: `dbbmm 95 res=75 buf=1500`\n"
     )
     all_text = (
-        "Here are the parameter options:\n\n" + mcp + "\n" + kde + "\n" + locoh + "\n" + dbbmm
+        "Here are the parameter options:\n\n" + mcp + "\n" + kde + "\n" + akde + "\n" + locoh + "\n" + dbbmm
         + "\nTip: bare numbers for `bw`, `gres`, etc. are treated as meters; add `km` to use kilometers."
     )
     if which is None:
         return all_text
     which = which.lower()
-    if which == "mcp": return mcp
-    if which == "kde": return kde
-    if which == "locoh": return locoh
-    if which == "dbbmm": return dbbmm
+    if which == "mcp":
+        return mcp
+    if which == "kde":
+        return kde
+    if which == "akde":
+        return akde
+    if which == "locoh":
+        return locoh
+    if which == "dbbmm":
+        return dbbmm
     return all_text
 
 # --------------------------------------------------------------------------------------
@@ -242,26 +259,24 @@ def handle_upload_initial(file):
     except Exception as e:
         print(f"[upload] failed to read CSV: {e}", file=sys.stderr)
         return [
-            [],  # chatbot messages
-            gr.update(visible=False),  # x
-            gr.update(visible=False),  # y
-            gr.update(visible=False),  # crs
-            render_empty_map(),        # map
-            gr.update(visible=False),  # x
-            gr.update(visible=False),  # y
-            gr.update(visible=False),  # crs
-            gr.update(visible=False),  # confirm
-            gr.update(visible=False),  # download
+            [],
+            gr.update(visible=False),
+            gr.update(visible=False),
+            gr.update(visible=False),
+            render_empty_map(),
+            gr.update(visible=False),
+            gr.update(visible=False),
+            gr.update(visible=False),
+            gr.update(visible=False),
+            gr.update(visible=False),
         ]
 
-    # Reset pending flags
     for k in PENDING_QUESTIONS:
         PENDING_QUESTIONS[k] = False
 
     cached_headers = get_cached_headers()
     lower_cols = [c.lower() for c in cached_headers]
 
-    # heuristic lon/lat candidates
     found_x = found_y = None
     latlon_guess = None
     try:
@@ -271,31 +286,25 @@ def handle_upload_initial(file):
     except Exception:
         pass
 
-    # A) explicit latitude/longitude
     if "latitude" in lower_cols and "longitude" in lower_cols:
         lat_col = cached_headers[lower_cols.index("latitude")]
         lon_col = cached_headers[lower_cols.index("longitude")]
 
         if looks_invalid_latlon(get_cached_df(), lat_col, lon_col):
-            return [
-                [{"role": "assistant", "content":
-                  "CSV uploaded. Your coordinates do not appear to be latitude/longitude. "
-                  "Please specify X (easting), Y (northing), and the CRS/UTM zone below "
-                  "(e.g., 'UTM 10T' or 'EPSG:32610')."}],
+            return [[{"role": "assistant", "content":
+                "CSV uploaded. Your coordinates do not appear to be latitude/longitude. "
+                "Please specify X (easting), Y (northing), and the CRS/UTM zone below "
+                "(e.g., 'UTM 10T' or 'EPSG:32610')."}],
                 gr.update(choices=cached_headers, value=lon_col, visible=True),
                 gr.update(choices=cached_headers, value=lat_col, visible=True),
                 gr.update(visible=True),
                 render_empty_map(),
-                gr.update(visible=True),
-                gr.update(visible=True),
-                gr.update(visible=True),
-                gr.update(visible=True),
-                gr.update(visible=False),
-            ]
+                gr.update(visible=True), gr.update(visible=True), gr.update(visible=True),
+                gr.update(visible=True), gr.update(visible=False)]
 
         df0 = get_cached_df().copy()
         df0["longitude"] = df0[lon_col]
-        df0["latitude"]  = df0[lat_col]
+        df0["latitude"] = df0[lat_col]
 
         from schema_detect import detect_id_column, detect_timestamp_column, ID_COL, TS_COL
         src_id = detect_id_column(df0)
@@ -305,10 +314,10 @@ def handle_upload_initial(file):
         set_cached_df(df1)
         map_html = build_preview_map(df1)
 
-        id_found  = (ID_COL in df1.columns)
-        ts_found  = (TS_COL in df1.columns)
-        id_note   = f"• **ID column**: `{src_id}`" if src_id else "• **ID column**: `not detected`"
-        ts_note   = f"• **Timestamp column**: `{src_ts}`" if src_ts else "• **Timestamp column**: `not detected`"
+        id_found = (ID_COL in df1.columns)
+        ts_found = (TS_COL in df1.columns)
+        id_note = f"• **ID column**: `{src_id}`" if src_id else "• **ID column**: `not detected`"
+        ts_note = f"• **Timestamp column**: `{src_ts}`" if src_ts else "• **Timestamp column**: `not detected`"
 
         tips = []
         if not id_found:
@@ -328,25 +337,17 @@ def handle_upload_initial(file):
             msg += "You can correct me in chat:\n" + "\n".join(f"  - {t}" for t in tips) + "\n\n"
         msg += _home_range_help()
 
-        return [
-            [{"role": "assistant", "content": msg}],
-            gr.update(visible=False),
-            gr.update(visible=False),
-            gr.update(visible=False),
-            map_html,
-            gr.update(visible=False),
-            gr.update(visible=False),
-            gr.update(visible=False),
-            gr.update(visible=False),
-            gr.update(visible=False),
-        ]
+        return [[{"role": "assistant", "content": msg}],
+                gr.update(visible=False), gr.update(visible=False), gr.update(visible=False),
+                map_html,
+                gr.update(visible=False), gr.update(visible=False), gr.update(visible=False),
+                gr.update(visible=False), gr.update(visible=False)]
 
-    # B) heuristic lon/lat guess
     if latlon_guess:
         df = get_cached_df()
         df0 = df.copy()
         df0["longitude"] = df0[found_x] if latlon_guess == "lonlat" else df0[found_y]
-        df0["latitude"]  = df0[found_y] if latlon_guess == "lonlat" else df0[found_x]
+        df0["latitude"] = df0[found_y] if latlon_guess == "lonlat" else df0[found_x]
 
         from schema_detect import detect_id_column, detect_timestamp_column, ID_COL, TS_COL
         src_id = detect_id_column(df0)
@@ -358,8 +359,8 @@ def handle_upload_initial(file):
 
         id_found = (ID_COL in df1.columns)
         ts_found = (TS_COL in df1.columns)
-        id_note  = f"• **ID column**: `{src_id}`" if src_id else "• **ID column**: `not detected`"
-        ts_note  = f"• **Timestamp column**: `{src_ts}`" if src_ts else "• **Timestamp column**: `not detected`"
+        id_note = f"• **ID column**: `{src_id}`" if src_id else "• **ID column**: `not detected`"
+        ts_note = f"• **Timestamp column**: `{src_ts}`" if src_ts else "• **Timestamp column**: `not detected`"
 
         tips = []
         if not id_found:
@@ -379,34 +380,21 @@ def handle_upload_initial(file):
             msg += "You can correct me in chat:\n" + "\n".join(f"  - {t}" for t in tips) + "\n\n"
         msg += _home_range_help()
 
-        return [
-            [{"role": "assistant", "content": msg}],
-            gr.update(visible=False),
-            gr.update(visible=False),
-            gr.update(visible=False),
-            map_html,
-            gr.update(visible=False),
-            gr.update(visible=False),
-            gr.update(visible=False),
-            gr.update(visible=False),
-            gr.update(visible=False),
-        ]
+        return [[{"role": "assistant", "content": msg}],
+                gr.update(visible=False), gr.update(visible=False), gr.update(visible=False),
+                map_html,
+                gr.update(visible=False), gr.update(visible=False), gr.update(visible=False),
+                gr.update(visible=False), gr.update(visible=False)]
 
-    # C) need user to pick X/Y and CRS
-    return [
-        [{"role": "assistant", "content":
-          "CSV uploaded. Your coordinates do not appear to be latitude/longitude. "
-          "Please specify X (easting), Y (northing), and the CRS/UTM zone below."}],
+    return [[{"role": "assistant", "content":
+        "CSV uploaded. Your coordinates do not appear to be latitude/longitude. "
+        "Please specify X (easting), Y (northing), and the CRS/UTM zone below."}],
         gr.update(choices=cached_headers, value=found_x, visible=True),
         gr.update(choices=cached_headers, value=found_y, visible=True),
         gr.update(visible=True),
         render_empty_map(),
-        gr.update(visible=True),
-        gr.update(visible=True),
-        gr.update(visible=True),
-        gr.update(visible=True),
-        gr.update(visible=False),
-    ]
+        gr.update(visible=True), gr.update(visible=True), gr.update(visible=True),
+        gr.update(visible=True), gr.update(visible=False)]
 
 
 def handle_upload_confirm(x_col, y_col, crs_text):
@@ -427,7 +415,7 @@ def handle_upload_confirm(x_col, y_col, crs_text):
 
         if lon_ok and lat_ok:
             df["longitude"] = df[x_col]
-            df["latitude"]  = df[y_col]
+            df["latitude"] = df[y_col]
         else:
             if not str(crs_text).strip():
                 return "<p>Your columns are named lon/lat but values are not geographic. Please enter a CRS (e.g., 'UTM 10T' or 'EPSG:32610').</p>"
@@ -438,7 +426,6 @@ def handle_upload_confirm(x_col, y_col, crs_text):
                 df["longitude"], df["latitude"] = transformer.transform(df[x_col].values, df[y_col].values)
             except Exception as e:
                 return f"<p>Failed to convert coordinates: {e}</p>"
-
     else:
         if not str(crs_text).strip():
             return "<p>Please enter a CRS or UTM zone before confirming (e.g., 'UTM 10T' or 'EPSG:32610').</p>"
@@ -454,6 +441,7 @@ def handle_upload_confirm(x_col, y_col, crs_text):
     set_cached_df(df)
     return build_preview_map(df)
 
+
 def confirm_and_hint(x_col, y_col, crs_text, chat_history):
     map_html = handle_upload_confirm(x_col, y_col, crs_text)
     guidance = _home_range_help()
@@ -465,12 +453,8 @@ def confirm_and_hint(x_col, y_col, crs_text, chat_history):
 # Analysis + chat handler
 # --------------------------------------------------------------------------------------
 def handle_chat(chat_history, user_message):
-    """
-    Handles user chat. Detects estimator requests or parameter questions.
-    """
     chat_history = list(chat_history)
 
-    # Mapping commands (id/timestamp)
     cmd = parse_metadata_command(user_message)
     if cmd:
         df = get_cached_df()
@@ -497,17 +481,18 @@ def handle_chat(chat_history, user_message):
         chat_history.append({"role": "assistant", "content": msg + (" " + " ".join(follow) if follow else "")})
         return chat_history, gr.update(), gr.update(visible=False)
 
-    # --- NEW: Generic "parameters?" overview (before LLM!) ---------------------------
     if _wants_parameters_overview(user_message):
         chat_history.append({"role": "assistant", "content": _parameters_markdown(None)})
         return chat_history, gr.update(), gr.update(visible=False)
 
-    # --- NEW: Estimator-specific parameter asks (no action verbs) --------------------
     if _is_parameter_question(user_message, "mcp"):
         chat_history.append({"role": "assistant", "content": _parameters_markdown("mcp")})
         return chat_history, gr.update(), gr.update(visible=False)
     if _is_parameter_question(user_message, "kde"):
         chat_history.append({"role": "assistant", "content": _parameters_markdown("kde")})
+        return chat_history, gr.update(), gr.update(visible=False)
+    if _is_parameter_question(user_message, "akde"):
+        chat_history.append({"role": "assistant", "content": _parameters_markdown("akde")})
         return chat_history, gr.update(), gr.update(visible=False)
     if _is_parameter_question(user_message, "locoh"):
         chat_history.append({"role": "assistant", "content": _parameters_markdown("locoh")})
@@ -516,25 +501,18 @@ def handle_chat(chat_history, user_message):
         chat_history.append({"role": "assistant", "content": _parameters_markdown("dbbmm")})
         return chat_history, gr.update(), gr.update(visible=False)
 
-    # --- Previously added: dBBMM parameter Q&A also stays (redundant but harmless) ---
-    if _is_parameter_question(user_message, "dbbmm"):
-        chat_history.append({"role": "assistant", "content": _parameters_markdown("dbbmm")})
-        return chat_history, gr.update(), gr.update(visible=False)
-
-    # Normal tool-intent call (with dataset context)
     context_raw = _current_dataset_context()
     context_safe = _json_safe(context_raw)
     tool, llm_output = ask_llm(chat_history, user_message, context=context_safe)
 
-    # -------------------------
     # Parse intents/keywords
-    # -------------------------
-    mcp_list, kde_list = [], []
+    mcp_list, kde_list, akde_list = [], [], []
     locoh_requested = False
     locoh_params = None
     dbbmm_list = []
     dbbmm_params = None
     kde_params = KDEParams()
+    akde_params = AKDEParams()
 
     warned_about_kde_100 = False
     if tool and tool.get("tool") == "home_range":
@@ -544,12 +522,12 @@ def handle_chat(chat_history, user_message):
 
         if method == "mcp":
             mcp_list = levels
-
         elif method == "kde":
             if 100 in levels:
                 warned_about_kde_100 = True
             kde_list = [min(p, 99) for p in levels]
-
+        elif method == "akde":
+            akde_list = levels or [95]
         elif method == "locoh":
             locoh_requested = True
             locoh_params = LoCoHParams(method=tool.get("locoh_method", "k"),
@@ -567,10 +545,8 @@ def handle_chat(chat_history, user_message):
         parsed = _parse_levels_allow_100(user_message)
         mcp_list = parsed or [95]
 
-    # KDE with meters/km bandwidth + kernel + grid res
-    if "kde" in msg_lower:
-        kde_list = parse_levels_from_text(user_message)  # existing (clamped later)
-
+    if "kde" in msg_lower and "akde" not in msg_lower:
+        kde_list = parse_levels_from_text(user_message)
         toks = parse_kv_tokens(user_message)
         bw_m = None
         if "bw" in toks or "bandwidth" in toks or "h" in toks:
@@ -589,14 +565,72 @@ def handle_chat(chat_history, user_message):
             except Exception:
                 gres_m = None
 
-        kde_params = KDEParams(
-            bandwidth_m=bw_m,
-            kernel=kernel,
-            grid_res_m=gres_m,
-            grid_size=200
-        )
+        kde_params = KDEParams(bandwidth_m=bw_m, kernel=kernel, grid_res_m=gres_m, grid_size=200)
 
-    # LoCoH keywords
+    if "akde" in msg_lower:
+        looks_like_levels = bool(re.search(r"\b(100|[1-9]?[0-9])\b", user_message))
+        looks_like_kv = "=" in user_message
+        looks_actiony = any(v in msg_lower for v in _PARAM_VERBS)
+        bare_akde = msg_lower.strip() == "akde"
+
+        if looks_like_levels or looks_like_kv or looks_actiony or bare_akde:
+            parsed = _parse_levels_allow_100(user_message)
+            akde_list = parsed or [95]
+            toks = parse_kv_tokens(user_message)
+
+            bw_m = None
+            if "bw" in toks or "bandwidth" in toks or "h" in toks:
+                v = toks.get("bw", toks.get("bandwidth", toks.get("h")))
+                try:
+                    bw_m = _parse_distance_to_meters(v)
+                except Exception:
+                    bw_m = None
+
+            gres_m = None
+            if "gres" in toks or "grid_res" in toks:
+                v = toks.get("gres", toks.get("grid_res"))
+                try:
+                    gres_m = _parse_distance_to_meters(v)
+                except Exception:
+                    gres_m = None
+
+            def _get_float(keys, default=None):
+                for k in keys:
+                    if k in toks:
+                        try:
+                            return float(toks[k])
+                        except Exception:
+                            pass
+                return default
+
+            def _get_int(keys, default):
+                for k in keys:
+                    if k in toks:
+                        try:
+                            return int(toks[k])
+                        except Exception:
+                            pass
+                return int(default)
+
+            model = toks.get("model", "auto").lower()
+            if model not in {"auto", "ou", "ouf"}:
+                model = "auto"
+
+            akde_params = AKDEParams(
+                bandwidth_m=bw_m,
+                grid_res_m=gres_m,
+                grid_size=200,
+                extent_buffer_mult=3.0,
+                min_points=_get_int(["min_points"], 15),
+                variogram_fast=True,
+                variogram_res=_get_int(["variogram_res"], 1),
+                variogram_dt=_get_float(["variogram_dt"], None),
+                model=model,
+                use_effective_n=True,
+                estimate_velocity_tau=True,
+                smooth=True,
+            )
+
     if "locoh" in msg_lower:
         locoh_requested = True
         toks = parse_kv_tokens(user_message)
@@ -624,11 +658,10 @@ def handle_chat(chat_history, user_message):
             iso = tuple(parsed) if parsed else (95,)
         locoh_params = LoCoHParams(method=method, k=k, a=a, r=r, isopleths=iso)
 
-    # dBBMM keywords (only arm if user gave levels, key=vals, or action verb)
     if "dbbmm" in msg_lower:
         looks_like_levels = bool(re.search(r"\b(100|[1-9]?[0-9])\b", user_message))
-        looks_like_kv     = "=" in user_message
-        looks_actiony     = any(v in msg_lower for v in _PARAM_VERBS)
+        looks_like_kv = "=" in user_message
+        looks_actiony = any(v in msg_lower for v in _PARAM_VERBS)
         if looks_like_levels or looks_like_kv or looks_actiony:
             dbbmm_list = _parse_levels_allow_100(user_message) or [95]
             toks = parse_kv_tokens(user_message)
@@ -662,7 +695,7 @@ def handle_chat(chat_history, user_message):
             )
 
     # If not an analysis request, answer naturally
-    if not mcp_list and not kde_list and not locoh_requested and not dbbmm_list:
+    if not mcp_list and not kde_list and not akde_list and not locoh_requested and not dbbmm_list:
         if PENDING_QUESTIONS["need_id"] and not PENDING_QUESTIONS["id_prompted"]:
             chat_history.append({"role": "assistant", "content":
                                  "I couldn’t detect an individual ID column. If your data has one, say: “ID column is tag_id”. "
@@ -701,8 +734,8 @@ def handle_chat(chat_history, user_message):
     locoh_result = None
     locoh_error = None
     dbbmm_result = None
+    akde_ran = False
 
-    # Run analyses
     if mcp_list:
         from estimators.mcp import add_mcps
         add_mcps(df, mcp_list)
@@ -714,16 +747,21 @@ def handle_chat(chat_history, user_message):
         requested_kde_percents.update(kde_list)
         results_exist = True
 
+    if akde_list:
+        try:
+            if "timestamp" not in df.columns:
+                raise ValueError("AKDE requires a timestamp column.")
+            add_akdes(df, akde_list, params=akde_params)
+            requested_akde_percents.update(akde_list)
+            akde_ran = True
+            results_exist = True
+        except Exception as e:
+            chat_history.append({"role": "assistant", "content": f"AKDE error: {e}"})
+
     if locoh_requested:
         try:
             df_locoh = df.rename(columns={"longitude": "lon", "latitude": "lat"})
-            locoh_result = compute_locoh(
-                df=df_locoh,
-                id_col="animal_id",
-                x_col="lon",
-                y_col="lat",
-                params=locoh_params or LoCoHParams()
-            )
+            locoh_result = compute_locoh(df=df_locoh, id_col="animal_id", x_col="lon", y_col="lat", params=locoh_params or LoCoHParams())
             set_locoh_results(locoh_result)
             results_exist = True
         except Exception as e:
@@ -748,8 +786,9 @@ def handle_chat(chat_history, user_message):
         except Exception as e:
             chat_history.append({"role": "assistant", "content": f"dBBMM error: {e}"})
 
-    effective_locoh  = locoh_result  if locoh_result  is not None else get_locoh_results()
-    effective_dbbmm  = dbbmm_result  if dbbmm_result  is not None else get_dbbmm_results()
+    effective_locoh = locoh_result if locoh_result is not None else get_locoh_results()
+    effective_dbbmm = dbbmm_result if dbbmm_result is not None else get_dbbmm_results()
+    effective_akde = get_akde_results()
 
     map_html = build_results_map(
         df,
@@ -757,8 +796,10 @@ def handle_chat(chat_history, user_message):
         kde_results=kde_results,
         requested_percents=requested_percents,
         requested_kde_percents=requested_kde_percents,
+        akde_results=effective_akde,
+        requested_akde_percents=requested_akde_percents,
         locoh_result=effective_locoh,
-        dbbmm_result=effective_dbbmm
+        dbbmm_result=effective_dbbmm,
     )
 
     msgs = []
@@ -766,6 +807,8 @@ def handle_chat(chat_history, user_message):
         msgs.append(f"MCP home ranges ({', '.join(str(p) for p in sorted(requested_percents))}%) calculated.")
     if requested_kde_percents:
         msgs.append(f"KDE home ranges ({', '.join(str(p) for p in sorted(requested_kde_percents))}%) calculated (raster & contours).")
+    if akde_ran:
+        msgs.append(f"AKDE home ranges ({', '.join(str(p) for p in sorted(set(akde_list)))}%) calculated (raster & contours).")
     if warned_about_kde_100:
         msgs.append("Note: KDE at 100% is not supported and has been replaced by 99%.")
     if locoh_result:
@@ -773,7 +816,7 @@ def handle_chat(chat_history, user_message):
     if locoh_error:
         msgs.append(f"LoCoH error: {locoh_error}")
     if dbbmm_list:
-        msgs.append(f"dBBMM UDs computed ({', '.join(str(p) for p in sorted(set(dbbmm_list))) }% isopleths). Raster + contours added.")
+        msgs.append(f"dBBMM UDs computed ({', '.join(str(p) for p in sorted(set(dbbmm_list)))}% isopleths). Raster + contours added.")
     if results_exist:
         msgs.append("_The download button is below the preview map._")
 
@@ -836,47 +879,25 @@ with gr.Blocks(title="SpatChat: Home Range Analysis") as demo:
                 type="messages",
                 value=[{"role": "assistant", "content": "Welcome to SpatChat! Please upload a CSV containing coordinates (lat/lon or UTM) and optional timestamp/animal_id to begin."}]
             )
-            user_input = gr.Textbox(
-                label="Ask Spatchat",
-                placeholder="Type commands...",
-                lines=1
-            )
-            file_input = gr.File(
-                label="Upload Movement CSV (.csv or .txt only)",
-                file_types=[".csv", ".txt"]
-            )
+            user_input = gr.Textbox(label="Ask Spatchat", placeholder="Type commands...", lines=1)
+            file_input = gr.File(label="Upload Movement CSV (.csv or .txt only)", file_types=[".csv", ".txt"])
             x_col = gr.Dropdown(label="X column", choices=[], visible=False)
             y_col = gr.Dropdown(label="Y column", choices=[], visible=False)
             crs_text = gr.Text(label="CRS (e.g. '32633', '33N', or 'EPSG:32633')", visible=False)
             confirm_btn = gr.Button("Confirm Coordinate Settings", visible=False)
         with gr.Column(scale=3):
             map_output = gr.HTML(label="Map Preview", value=render_empty_map(), show_label=False)
-            download_btn = gr.DownloadButton(
-                "📥 Download Results",
-                value=None,
-                visible=False
-            )
+            download_btn = gr.DownloadButton("📥 Download Results", value=None, visible=False)
 
     demo.queue(max_size=16)
 
     file_input.change(
         fn=handle_upload_initial,
         inputs=file_input,
-        outputs=[
-            chatbot, x_col, y_col, crs_text, map_output,
-            x_col, y_col, crs_text, confirm_btn, download_btn
-        ]
+        outputs=[chatbot, x_col, y_col, crs_text, map_output, x_col, y_col, crs_text, confirm_btn, download_btn]
     )
-    confirm_btn.click(
-        fn=confirm_and_hint,
-        inputs=[x_col, y_col, crs_text, chatbot],
-        outputs=[map_output, chatbot]
-    )
-    user_input.submit(
-        fn=handle_chat,
-        inputs=[chatbot, user_input],
-        outputs=[chatbot, map_output, download_btn]
-    )
+    confirm_btn.click(fn=confirm_and_hint, inputs=[x_col, y_col, crs_text, chatbot], outputs=[map_output, chatbot])
+    user_input.submit(fn=handle_chat, inputs=[chatbot, user_input], outputs=[chatbot, map_output, download_btn])
     user_input.submit(lambda *args: "", inputs=None, outputs=user_input)
 
 demo.launch(ssr_mode=False)
